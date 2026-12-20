@@ -1,5 +1,5 @@
 (function () {
-	let action, blender_setting;
+	let action, blender_setting, flip_setting;
 	const THREE_VER = '0.128.0';
 	const CDN = `https://cdn.jsdelivr.net/npm/three@${THREE_VER}/examples/js/`;
 	const SCRIPTS = {
@@ -7,6 +7,7 @@
 		fflate: CDN + 'libs/fflate.min.js',
 		gltf: CDN + 'loaders/GLTFLoader.js',
 		fbx: CDN + 'loaders/FBXLoader.js',
+		jszip: 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js',
 	};
 	const loaded = {};
 
@@ -22,16 +23,23 @@
 		return loaded[key];
 	}
 
-	async function getLoader(ext) {
+	async function getJSZip() {
+		if (window.JSZip) return window.JSZip;
+		await loadScript('jszip');
+		if (!window.JSZip) throw new Error('Could not load the zip library');
+		return window.JSZip;
+	}
+
+	async function getLoader(ext, manager) {
 		if (ext === 'glb' || ext === 'gltf') {
 			await loadScript('gltf');
-			return new THREE.GLTFLoader();
+			return new THREE.GLTFLoader(manager);
 		}
 		if (ext === 'fbx') {
 			await loadScript('inflate', true);
 			await loadScript('fflate', true);
 			await loadScript('fbx');
-			return new THREE.FBXLoader();
+			return new THREE.FBXLoader(manager);
 		}
 		throw new Error('Unsupported format: ' + ext);
 	}
@@ -90,9 +98,12 @@
 		try {
 			const c = document.createElement('canvas');
 			c.width = w; c.height = h;
-			c.getContext('2d').drawImage(img, 0, 0);
+			const ctx = c.getContext('2d');
+			ctx.drawImage(img, 0, 0);
 			const tex = new Texture({ name: (map.name || 'texture') + '.png' }).fromDataURL(c.toDataURL('image/png')).add(false);
-			const info = { tex, w, h, flipY: map.flipY };
+			let pixels = null;
+			try { pixels = ctx.getImageData(0, 0, w, h).data; } catch (e) {}
+			const info = { tex, w, h, pixels, specFlip: map.flipY !== false, noFlipHits: 0, flipHits: 0 };
 			cache.set(img, info);
 			return info;
 		} catch (e) {
@@ -101,30 +112,78 @@
 		}
 	}
 
+	function triCentroidUV(uvAttr, a, b, c) {
+		return [
+			(uvAttr.getX(a) + uvAttr.getX(b) + uvAttr.getX(c)) / 3,
+			(uvAttr.getY(a) + uvAttr.getY(b) + uvAttr.getY(c)) / 3,
+		];
+	}
+
+	function isTransparentAt(info, u, vTop) {
+		const x = Math.min(info.w - 1, Math.max(0, Math.floor(u * info.w)));
+		const y = Math.min(info.h - 1, Math.max(0, Math.floor(vTop * info.h)));
+		return info.pixels[(y * info.w + x) * 4 + 3] < 13;
+	}
+
+	// Some exporters (including old Blockbench versions) write glTF UVs upside down.
+	// Count how many faces land on transparent texels each way and pick the better one.
+	function decideFlip(info) {
+		const mode = flip_setting ? flip_setting.value : 'auto';
+		if (mode === 'on') return true;
+		if (mode === 'off') return false;
+		if (info.pixels && info.noFlipHits !== info.flipHits) {
+			return info.flipHits < info.noFlipHits;
+		}
+		return info.specFlip; // FBX etc. = flip, glTF (flipY=false) = no flip
+	}
+
+	function indexOf(geo, count) {
+		return geo.index ? geo.index.array : Array.from({ length: count }, (_, i) => i);
+	}
+
 	function buildMeshes(root, scale) {
 		const created = [];
 		const texCache = new Map();
+		const meshObjs = [];
 		root.updateWorldMatrix(true, true);
-		const v = new THREE.Vector3();
-
 		root.traverse((obj) => {
-			if (!obj.isMesh || !obj.geometry) return;
-			const geo = obj.geometry;
-			const pos = geo.attributes.position;
-			if (!pos) return;
-			const uvAttr = geo.attributes.uv;
+			if (obj.isMesh && obj.geometry && obj.geometry.attributes.position) meshObjs.push(obj);
+		});
+
+		// Pass 1: load textures and work out UV orientation per texture
+		const infos = new Map();
+		for (const obj of meshObjs) {
 			const mat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
 			const info = mat && imageToTexture(mat.map, texCache);
-			const tex = info && info.tex;
-			if (info) {
-				// UVs are stored in project-resolution space, so match it to the texture
-				Project.texture_width = Math.max(Project.texture_width || 0, info.w);
-				Project.texture_height = Math.max(Project.texture_height || 0, info.h);
+			infos.set(obj, info);
+			const uvAttr = obj.geometry.attributes.uv;
+			if (info && info.pixels && uvAttr) {
+				const index = indexOf(obj.geometry, obj.geometry.attributes.position.count);
+				for (let i = 0; i + 2 < index.length; i += 3) {
+					const [u, v] = triCentroidUV(uvAttr, index[i], index[i + 1], index[i + 2]);
+					if (isTransparentAt(info, u, v)) info.noFlipHits++;
+					if (isTransparentAt(info, u, 1 - v)) info.flipHits++;
+				}
 			}
-			const tw = Project.texture_width || 16;
-			const th = Project.texture_height || 16;
-			// glTF uses a top-left UV origin (flipY=false); FBX/others use bottom-left
-			const flipV = info ? info.flipY !== false : true;
+		}
+		texCache.forEach((info) => {
+			Project.texture_width = Math.max(Project.texture_width || 0, info.w);
+			Project.texture_height = Math.max(Project.texture_height || 0, info.h);
+			info.flip = decideFlip(info);
+		});
+
+		// Pass 2: build the meshes
+		const tw = Project.texture_width || 16;
+		const th = Project.texture_height || 16;
+		const v = new THREE.Vector3();
+
+		for (const obj of meshObjs) {
+			const geo = obj.geometry;
+			const pos = geo.attributes.position;
+			const uvAttr = geo.attributes.uv;
+			const info = infos.get(obj);
+			const tex = info && info.tex;
+			const flipV = info ? info.flip : true;
 
 			const mesh = new Mesh({ name: obj.name || 'mesh', vertices: {} });
 			const keys = [];
@@ -133,7 +192,7 @@
 				keys.push(mesh.addVertices([v.x, v.y, v.z])[0]);
 			}
 
-			const index = geo.index ? geo.index.array : Array.from({ length: pos.count }, (_, i) => i);
+			const index = indexOf(geo, pos.count);
 			for (let i = 0; i + 2 < index.length; i += 3) {
 				const ids = [keys[index[i]], keys[index[i + 1]], keys[index[i + 2]]];
 				if (new Set(ids).size < 3) continue;
@@ -148,39 +207,117 @@
 			}
 			mesh.init();
 			created.push(mesh);
-		});
+		}
 		return created;
 	}
 
-	async function importFile(file) {
-		const name = file.name || '';
-		const ext = name.split('.').pop().toLowerCase();
-		let buffer, loaderExt = ext;
+	const MODEL_EXTS = ['glb', 'gltf', 'fbx', 'blend'];
+	const RESOURCE_MIME = {
+		png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp',
+		gif: 'image/gif', bmp: 'image/bmp', bin: 'application/octet-stream',
+	};
+	const extOf = (n) => (n.split('.').pop() || '').toLowerCase();
+	const baseName = (p) => p.replace(/\\/g, '/').split('/').pop();
+	const normPath = (p) => p.replace(/\\/g, '/').replace(/^(\.\/|\/)+/, '').replace(/\/\.\//g, '/').replace(/\/+/g, '/').toLowerCase();
 
-		if (ext === 'blend') {
-			if (!file.path) throw new Error('Could not get the file path for the .blend file.');
+	// Turn the picked files (models, zips, loose textures/.bin) into models + resources
+	async function expandFiles(files) {
+		const models = [], resources = [];
+		const addEntry = (path, buffer, fsPath) => {
+			const ext = extOf(path);
+			if (MODEL_EXTS.includes(ext)) models.push({ name: baseName(path), path, ext, buffer, fsPath });
+			else if (RESOURCE_MIME[ext]) resources.push({ path, buffer });
+		};
+		for (const f of files) {
+			if (extOf(f.name || '') === 'zip') {
+				const JSZip = await getJSZip();
+				const zip = await JSZip.loadAsync(toArrayBuffer(f.content));
+				const entries = Object.values(zip.files).filter((e) => !e.dir && !/(^|\/)(__MACOSX\/|\._)/.test(e.name));
+				for (const e of entries) {
+					const ext = extOf(e.name);
+					if (MODEL_EXTS.includes(ext) || RESOURCE_MIME[ext]) addEntry(e.name, await e.async('arraybuffer'), null);
+				}
+			} else {
+				const ext = extOf(f.name || '');
+				addEntry(f.name, ext === 'blend' ? null : toArrayBuffer(f.content), f.path);
+			}
+		}
+		return { models, resources };
+	}
+
+	// Lets loaders find textures / .bin files that live in the zip, via blob URLs
+	function makeManager(model, resources) {
+		const byPath = new Map(), byBase = new Map(), blobs = [];
+		resources.forEach((r) => {
+			byPath.set(normPath(r.path), r);
+			byBase.set(baseName(r.path).toLowerCase(), r);
+		});
+		const dir = model.path.replace(/\\/g, '/').split('/').slice(0, -1).join('/');
+		const blobFor = (r) => {
+			if (!r.url) {
+				r.url = URL.createObjectURL(new Blob([r.buffer], { type: RESOURCE_MIME[extOf(r.path)] }));
+				blobs.push(r.url);
+			}
+			return r.url;
+		};
+		const state = { started: false, finished: false, resolve: null };
+		const manager = new THREE.LoadingManager();
+		manager.onStart = () => { state.started = true; };
+		manager.onLoad = () => { state.finished = true; if (state.resolve) state.resolve(); };
+		manager.setURLModifier((url) => {
+			if (/^(data|blob):/.test(url)) return url;
+			let clean = url.split('?')[0];
+			try { clean = decodeURIComponent(clean); } catch (e) {}
+			clean = normPath(clean);
+			const r = byPath.get(normPath(dir + '/' + clean)) || byPath.get(clean) || byBase.get(baseName(clean));
+			return r ? blobFor(r) : url;
+		});
+		return {
+			manager,
+			// Resolves once every texture the loader started fetching has finished
+			whenLoaded: () => (!state.started || state.finished)
+				? Promise.resolve()
+				: new Promise((res) => { state.resolve = res; setTimeout(res, 15000); }),
+			cleanup: () => blobs.forEach((u) => URL.revokeObjectURL(u)),
+		};
+	}
+
+	async function importModel(model, resources) {
+		let buffer = model.buffer, loaderExt = model.ext;
+
+		if (model.ext === 'blend') {
+			let path = model.fsPath;
+			if (!path) {
+				if (!isApp) throw new Error('.blend import needs the Blockbench desktop app (it calls Blender to convert the file).');
+				path = require('path').join(require('os').tmpdir(), 'bb_import_' + Date.now() + '.blend');
+				require('fs').writeFileSync(path, Buffer.from(model.buffer));
+			}
 			Blockbench.showQuickMessage('Converting with Blender…', 3000);
-			buffer = await convertBlend(file.path);
+			buffer = await convertBlend(path);
 			loaderExt = 'glb';
-		} else {
-			buffer = toArrayBuffer(file.content);
 		}
 
-		const loader = await getLoader(loaderExt);
-		const scene = await parseWith(loader, loaderExt, buffer);
+		const ctx = makeManager(model, resources);
+		try {
+			const loader = await getLoader(loaderExt, ctx.manager);
+			const scene = await parseWith(loader, loaderExt, buffer);
+			await ctx.whenLoaded();
 
-		// glTF is in meters, FBX usually in cm; Blockbench uses 16 units per block (~1 m)
-		const scale = loaderExt === 'fbx' ? 0.16 : 16;
+			// glTF is in meters, FBX usually in cm; Blockbench uses 16 units per block (~1 m)
+			const scale = loaderExt === 'fbx' ? 0.16 : 16;
 
-		Undo.initEdit({ outliner: true, elements: [], textures: [] });
-		const meshes = buildMeshes(scene, scale);
-		if (!meshes.length) {
-			Undo.cancelEdit();
-			throw new Error('No meshes found in ' + name);
+			Undo.initEdit({ outliner: true, elements: [], textures: [] });
+			const meshes = buildMeshes(scene, scale);
+			if (!meshes.length) {
+				Undo.cancelEdit();
+				throw new Error('No meshes found in ' + model.name);
+			}
+			Undo.finishEdit('Import 3D model', { outliner: true, elements: meshes, textures: Texture.all });
+			Canvas.updateAll();
+			Blockbench.showQuickMessage(`Imported ${meshes.length} mesh(es) from ${model.name}`, 2500);
+		} finally {
+			ctx.cleanup();
 		}
-		Undo.finishEdit('Import 3D model', { outliner: true, elements: meshes, textures: Texture.all });
-		Canvas.updateAll();
-		Blockbench.showQuickMessage(`Imported ${meshes.length} mesh(es) from ${name}`, 2500);
 	}
 
 	function startImport() {
@@ -190,18 +327,25 @@
 		}
 		Blockbench.import(
 			{
-				extensions: ['glb', 'gltf', 'fbx', 'blend'],
-				type: '3D Model',
+				extensions: ['glb', 'gltf', 'fbx', 'blend', 'zip', 'bin', 'png', 'jpg', 'jpeg', 'webp'],
+				type: '3D Model or .zip bundle',
 				readtype: 'binary',
 				multiple: true,
 			},
 			async (files) => {
-				for (const f of files) {
-					try { await importFile(f); }
-					catch (e) {
-						console.error(e);
-						Blockbench.showMessageBox({ title: 'Import failed', message: String(e.message || e) });
+				try {
+					const { models, resources } = await expandFiles(files);
+					if (!models.length) throw new Error('No .glb, .gltf, .fbx or .blend model found in the selection.');
+					for (const m of models) {
+						try { await importModel(m, resources); }
+						catch (e) {
+							console.error(e);
+							Blockbench.showMessageBox({ title: 'Import failed: ' + m.name, message: String(e.message || e) });
+						}
 					}
+				} catch (e) {
+					console.error(e);
+					Blockbench.showMessageBox({ title: 'Import failed', message: String(e.message || e) });
 				}
 			}
 		);
@@ -210,9 +354,9 @@
 	Plugin.register('model_importer', {
 		title: 'GLB / FBX / Blend Importer',
 		author: 'You',
-		description: 'Import .glb, .gltf, .fbx and .blend files as editable meshes. .blend requires the desktop app and Blender installed.',
+		description: 'Import .glb, .gltf, .fbx and .blend files, or .zip bundles containing them (with textures and .bin files), as editable meshes. .blend requires the desktop app and Blender installed.',
 		icon: 'upload_file',
-		version: '1.0.1',
+		version: '1.0.3',
 		min_version: '4.8.0',
 		variant: 'both',
 		onload() {
@@ -222,6 +366,14 @@
 				description: 'Path to the Blender executable, used to import .blend files. Leave as "blender" if it is on your PATH.',
 				type: 'text',
 				value: 'blender',
+			});
+			flip_setting = new Setting('import_flip_v', {
+				name: 'Importer: flip texture V',
+				category: 'general',
+				description: 'Some exporters write upside-down UVs. Auto detects this from the texture; override if textures look flipped.',
+				type: 'select',
+				value: 'auto',
+				options: { auto: 'Auto-detect', on: 'Always flip', off: 'Never flip' },
 			});
 			action = new Action('import_3d_models', {
 				name: 'Import GLB / FBX / Blend',
@@ -234,6 +386,7 @@
 		onunload() {
 			if (action) action.delete();
 			if (blender_setting) blender_setting.delete();
+			if (flip_setting) flip_setting.delete();
 		},
 	});
 })();
