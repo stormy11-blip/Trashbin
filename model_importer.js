@@ -1,5 +1,5 @@
 (function () {
-	let action, blender_setting, flip_setting;
+	let action, blender_setting, flip_setting, scale_setting;
 	const THREE_VER = '0.128.0';
 	const CDN = `https://cdn.jsdelivr.net/npm/three@${THREE_VER}/examples/js/`;
 	const SCRIPTS = {
@@ -89,34 +89,30 @@
 	}
 
 	// --- Three.js scene -> Blockbench meshes ---
-	function imageToTexture(map, cache) {
+	function imageToTexture(map, cache, names) {
 		if (!map || !map.image) return null;
 		const img = map.image;
 		const w = img.width || img.naturalWidth || 16;
 		const h = img.height || img.naturalHeight || 16;
-		if (cache.has(img)) return cache.get(img);
+		const src = img.currentSrc || img.src;
+		const key = src || img;
+		if (cache.has(key)) return cache.get(key);
 		try {
 			const c = document.createElement('canvas');
 			c.width = w; c.height = h;
 			const ctx = c.getContext('2d');
 			ctx.drawImage(img, 0, 0);
-			const tex = new Texture({ name: (map.name || 'texture') + '.png' }).fromDataURL(c.toDataURL('image/png')).add(false);
+			const name = (names && src && names.get(src)) || ((map.name || 'texture') + '.png');
+			const tex = new Texture({ name }).fromDataURL(c.toDataURL('image/png')).add(false);
 			let pixels = null;
 			try { pixels = ctx.getImageData(0, 0, w, h).data; } catch (e) {}
 			const info = { tex, w, h, pixels, specFlip: map.flipY !== false, noFlipHits: 0, flipHits: 0 };
-			cache.set(img, info);
+			cache.set(key, info);
 			return info;
 		} catch (e) {
 			console.warn('Texture import failed', e);
 			return null;
 		}
-	}
-
-	function triCentroidUV(uvAttr, a, b, c) {
-		return [
-			(uvAttr.getX(a) + uvAttr.getX(b) + uvAttr.getX(c)) / 3,
-			(uvAttr.getY(a) + uvAttr.getY(b) + uvAttr.getY(c)) / 3,
-		];
 	}
 
 	function isTransparentAt(info, u, vTop) {
@@ -141,7 +137,29 @@
 		return geo.index ? geo.index.array : Array.from({ length: count }, (_, i) => i);
 	}
 
-	function buildMeshes(root, scale) {
+	// Which material each triangle uses (meshes can have several, split into groups)
+	function triMaterialIndices(geo, triCount) {
+		const arr = new Uint16Array(triCount);
+		if (geo.groups && geo.groups.length) {
+			for (const g of geo.groups) {
+				const start = Math.floor(g.start / 3);
+				const end = Math.min(triCount, Math.floor((g.start + g.count) / 3));
+				for (let t = start; t < end; t++) arr[t] = g.materialIndex || 0;
+			}
+		}
+		return arr;
+	}
+
+	// UVs of a triangle, shifted into the 0-1 tile that holds its centre (handles repeating textures)
+	function triUVs(uvAttr, a, b, c) {
+		const u = [uvAttr.getX(a), uvAttr.getX(b), uvAttr.getX(c)];
+		const v = [uvAttr.getY(a), uvAttr.getY(b), uvAttr.getY(c)];
+		const du = Math.floor((u[0] + u[1] + u[2]) / 3);
+		const dv = Math.floor((v[0] + v[1] + v[2]) / 3);
+		return { u: u.map((x) => x - du), v: v.map((x) => x - dv) };
+	}
+
+	function buildMeshes(root, scale, names) {
 		const created = [];
 		const texCache = new Map();
 		const meshObjs = [];
@@ -150,20 +168,27 @@
 			if (obj.isMesh && obj.geometry && obj.geometry.attributes.position) meshObjs.push(obj);
 		});
 
-		// Pass 1: load textures and work out UV orientation per texture
-		const infos = new Map();
+		// Pass 1: load every material's texture and work out UV orientation per texture
+		const prepared = new Map();
 		for (const obj of meshObjs) {
-			const mat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
-			const info = mat && imageToTexture(mat.map, texCache);
-			infos.set(obj, info);
-			const uvAttr = obj.geometry.attributes.uv;
-			if (info && info.pixels && uvAttr) {
-				const index = indexOf(obj.geometry, obj.geometry.attributes.position.count);
-				for (let i = 0; i + 2 < index.length; i += 3) {
-					const [u, v] = triCentroidUV(uvAttr, index[i], index[i + 1], index[i + 2]);
-					if (isTransparentAt(info, u, v)) info.noFlipHits++;
-					if (isTransparentAt(info, u, 1 - v)) info.flipHits++;
-				}
+			const geo = obj.geometry;
+			const index = indexOf(geo, geo.attributes.position.count);
+			const triCount = Math.floor(index.length / 3);
+			const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+			const infos = mats.map((m) => m && imageToTexture(m.map, texCache, names));
+			const triMat = triMaterialIndices(geo, triCount);
+			prepared.set(obj, { index, triCount, infos, triMat });
+
+			const uvAttr = geo.attributes.uv;
+			if (!uvAttr) continue;
+			for (let t = 0; t < triCount; t++) {
+				const info = infos[triMat[t]] || infos[0];
+				if (!info || !info.pixels) continue;
+				const q = triUVs(uvAttr, index[t * 3], index[t * 3 + 1], index[t * 3 + 2]);
+				const cu = (q.u[0] + q.u[1] + q.u[2]) / 3;
+				const cv = (q.v[0] + q.v[1] + q.v[2]) / 3;
+				if (isTransparentAt(info, cu, cv)) info.noFlipHits++;
+				if (isTransparentAt(info, cu, 1 - cv)) info.flipHits++;
 			}
 		}
 		texCache.forEach((info) => {
@@ -181,9 +206,7 @@
 			const geo = obj.geometry;
 			const pos = geo.attributes.position;
 			const uvAttr = geo.attributes.uv;
-			const info = infos.get(obj);
-			const tex = info && info.tex;
-			const flipV = info ? info.flip : true;
+			const { index, triCount, infos, triMat } = prepared.get(obj);
 
 			const mesh = new Mesh({ name: obj.name || 'mesh', vertices: {} });
 			const keys = [];
@@ -192,17 +215,23 @@
 				keys.push(mesh.addVertices([v.x, v.y, v.z])[0]);
 			}
 
-			const index = indexOf(geo, pos.count);
-			for (let i = 0; i + 2 < index.length; i += 3) {
+			for (let t = 0; t < triCount; t++) {
+				const i = t * 3;
 				const ids = [keys[index[i]], keys[index[i + 1]], keys[index[i + 2]]];
 				if (new Set(ids).size < 3) continue;
+				const info = infos[triMat[t]] || infos[0];
+				const flipV = info ? info.flip : true;
 				const uv = {};
-				ids.forEach((id, n) => {
-					const vi = index[i + n];
-					uv[id] = uvAttr ? [uvAttr.getX(vi) * tw, (flipV ? 1 - uvAttr.getY(vi) : uvAttr.getY(vi)) * th] : [0, 0];
-				});
+				if (uvAttr) {
+					const q = triUVs(uvAttr, index[i], index[i + 1], index[i + 2]);
+					ids.forEach((id, n) => {
+						uv[id] = [q.u[n] * tw, (flipV ? 1 - q.v[n] : q.v[n]) * th];
+					});
+				} else {
+					ids.forEach((id) => { uv[id] = [0, 0]; });
+				}
 				const face = new MeshFace(mesh, { vertices: ids, uv });
-				if (tex) face.texture = tex.uuid;
+				if (info) face.texture = info.tex.uuid;
 				mesh.addFaces(face);
 			}
 			mesh.init();
@@ -247,7 +276,7 @@
 
 	// Lets loaders find textures / .bin files that live in the zip, via blob URLs
 	function makeManager(model, resources) {
-		const byPath = new Map(), byBase = new Map(), blobs = [];
+		const byPath = new Map(), byBase = new Map(), blobs = [], names = new Map();
 		resources.forEach((r) => {
 			byPath.set(normPath(r.path), r);
 			byBase.set(baseName(r.path).toLowerCase(), r);
@@ -257,6 +286,7 @@
 			if (!r.url) {
 				r.url = URL.createObjectURL(new Blob([r.buffer], { type: RESOURCE_MIME[extOf(r.path)] }));
 				blobs.push(r.url);
+				names.set(r.url, baseName(r.path));
 			}
 			return r.url;
 		};
@@ -274,6 +304,7 @@
 		});
 		return {
 			manager,
+			names,
 			// Resolves once every texture the loader started fetching has finished
 			whenLoaded: () => (!state.started || state.finished)
 				? Promise.resolve()
@@ -304,17 +335,18 @@
 			await ctx.whenLoaded();
 
 			// glTF is in meters, FBX usually in cm; Blockbench uses 16 units per block (~1 m)
-			const scale = loaderExt === 'fbx' ? 0.16 : 16;
+			const mult = Number(scale_setting && scale_setting.value) || 1;
+			const scale = (loaderExt === 'fbx' ? 0.16 : 16) * mult;
 
 			Undo.initEdit({ outliner: true, elements: [], textures: [] });
-			const meshes = buildMeshes(scene, scale);
+			const meshes = buildMeshes(scene, scale, ctx.names);
 			if (!meshes.length) {
 				Undo.cancelEdit();
 				throw new Error('No meshes found in ' + model.name);
 			}
 			Undo.finishEdit('Import 3D model', { outliner: true, elements: meshes, textures: Texture.all });
 			Canvas.updateAll();
-			Blockbench.showQuickMessage(`Imported ${meshes.length} mesh(es) from ${model.name}`, 2500);
+			Blockbench.showQuickMessage(`Imported ${meshes.length} mesh(es) from ${model.name}${note}`, 4000);
 		} finally {
 			ctx.cleanup();
 		}
@@ -356,7 +388,7 @@
 		author: 'You',
 		description: 'Import .glb, .gltf, .fbx and .blend files, or .zip bundles containing them (with textures and .bin files), as editable meshes. .blend requires the desktop app and Blender installed.',
 		icon: 'upload_file',
-		version: '1.0.3',
+		version: '1.0.4',
 		min_version: '4.8.0',
 		variant: 'both',
 		onload() {
@@ -375,6 +407,16 @@
 				value: 'auto',
 				options: { auto: 'Auto-detect', on: 'Always flip', off: 'Never flip' },
 			});
+			scale_setting = new Setting('import_scale_multiplier', {
+				name: 'Importer: scale multiplier',
+				category: 'general',
+				description: 'Multiplies the size of imported models. Use e.g. 0.05 for very large models.',
+				type: 'number',
+				value: 1,
+				min: 0.0001,
+				max: 1000,
+				step: 0.01,
+			});
 			action = new Action('import_3d_models', {
 				name: 'Import GLB / FBX / Blend',
 				description: 'Import a .glb, .fbx or .blend file as meshes',
@@ -387,6 +429,7 @@
 			if (action) action.delete();
 			if (blender_setting) blender_setting.delete();
 			if (flip_setting) flip_setting.delete();
+			if (scale_setting) scale_setting.delete();
 		},
 	});
 })();
