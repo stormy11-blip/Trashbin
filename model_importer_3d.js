@@ -197,7 +197,7 @@
 	
 	}
 
-	Plugin.register('model_importer_3d', {
+	Plugin.register('model_importer', {
 		title: 'GLB / FBX / Blend Importer',
 		author: 'You',
 		description: 'Import .glb, .gltf, .fbx and .blend files as editable meshes. .blend requires the desktop app and Blender installed.',
