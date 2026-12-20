@@ -200,6 +200,7 @@
 		// Pass 2: build the meshes
 		const tw = Project.texture_width || 16;
 		const th = Project.texture_height || 16;
+		lastResolution = [tw, th];
 		const v = new THREE.Vector3();
 
 		for (const obj of meshObjs) {
@@ -313,6 +314,30 @@
 		};
 	}
 
+	// Blockbench may resize the project when textures finish loading, which would
+	// rescale every UV. Wait for the images, then put the resolution back.
+	async function lockResolution(textures) {
+		const [tw, th] = lastResolution;
+		for (let i = 0; i < 30; i++) {
+			if (textures.every((t) => !t.img || t.img.complete)) break;
+			await new Promise((r) => setTimeout(r, 100));
+		}
+		let changed = false;
+		if (Project.texture_width !== tw || Project.texture_height !== th) {
+			Project.texture_width = tw;
+			Project.texture_height = th;
+			changed = true;
+		}
+		textures.forEach((t) => {
+			if ('uv_width' in t && (t.uv_width !== tw || t.uv_height !== th)) {
+				t.uv_width = tw;
+				t.uv_height = th;
+				changed = true;
+			}
+		});
+		if (changed) Canvas.updateAll();
+	}
+
 	async function importModel(model, resources) {
 		let buffer = model.buffer, loaderExt = model.ext;
 
@@ -346,6 +371,7 @@
 			}
 			Undo.finishEdit('Import 3D model', { outliner: true, elements: meshes, textures: Texture.all });
 			Canvas.updateAll();
+			await lockResolution(Texture.all.slice());
 			Blockbench.showQuickMessage(`Imported ${meshes.length} mesh(es) from ${model.name}${note}`, 4000);
 		} finally {
 			ctx.cleanup();
@@ -388,7 +414,7 @@
 		author: 'You',
 		description: 'Import .glb, .gltf, .fbx and .blend files, or .zip bundles containing them (with textures and .bin files), as editable meshes. .blend requires the desktop app and Blender installed.',
 		icon: 'upload_file',
-		version: '1.0.4',
+		version: '1.0.5',
 		min_version: '4.8.0',
 		variant: 'both',
 		onload() {
